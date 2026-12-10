@@ -34,11 +34,16 @@ class Model:
                          for _ in range(vocab)),tuple((0.0,)*(width+1) for _ in range(vocab)))
 
 
+def model_logits(model,frames):
+    """Project frame features through the linear model to raw logits."""
+    return [tuple(math.fsum((channel[0],*(weight*x for weight,x in zip(channel[1:],frame))))
+                    for channel in model.weights) for frame in frames]
+
+
 def align_sample(model,sample):
     if any(len(row)!=model.width for row in sample.frames):
         raise ValueError(f"sample {sample.key!r} has incompatible frame width")
-    logits = [tuple(math.fsum((channel[0],*(weight*x for weight,x in zip(channel[1:],frame))))
-                    for channel in model.weights) for frame in sample.frames]
+    logits = model_logits(model,sample.frames)
     result=align(logits,sample.labels,vocab=model.vocab)
     if result.feasible and not math.isfinite(result.loss):
         raise ValueError(f"sample {sample.key!r} has loss outside finite report range")
@@ -55,15 +60,59 @@ def score(model,sample):
             "feasible":result.feasible}
 
 
+def project_gradient(model,sample,frame_gradient):
+    """Reduce per-frame CTC gradient rows to the model tensor gradient.
+
+    The reduction uses one accurate fsum per tensor cell in frame order,
+    so segmented callers that supply the same per-frame term stream reproduce
+    the exact gradient of a whole-sequence ``_contribution`` call.
+    """
+    if len(frame_gradient) != len(sample.frames):
+        raise ValueError("frame gradient length must match the sample frame count")
+    return tuple(
+        (math.fsum(row[k] for row in frame_gradient), *(
+            math.fsum(row[k]*frame[j] for row,frame in zip(frame_gradient,sample.frames))
+            for j in range(model.width)))
+        for k in range(model.vocab))
+
+
+def frame_projection_terms(model,sample,frame_gradient,lo=0,hi=None):
+    """Exact per-frame inputs consumed by :func:`project_gradient`.
+
+    Returns one ``vocab x (width+1)`` vector per frame in [lo, hi): the
+    bias term is the CTC gradient at symbol k and feature terms are the
+    gradient/frame products. Concatenating segment term streams in frame
+    order and reducing each cell with ``math.fsum`` is identical to the
+    single whole-sequence projection.
+    """
+    if hi is None:
+        hi=len(sample.frames)
+    if not 0 <= lo <= hi <= len(sample.frames):
+        raise ValueError("frame range outside the sample")
+    terms=[]
+    for t in range(lo,hi):
+        row=frame_gradient[t]
+        frame=sample.frames[t]
+        terms.append(tuple(
+            (row[k], *(row[k]*frame[j] for j in range(model.width)))
+            for k in range(model.vocab)))
+    return tuple(terms)
+
+
+def reduce_terms(model,terms):
+    """Reduce ordered per-frame projection terms to a model gradient."""
+    count=len(terms)
+    return tuple(
+        tuple(math.fsum(terms[t][k][j] for t in range(count))
+              for j in range(model.width+1))
+        for k in range(model.vocab))
+
+
 def _contribution(model,sample):
     result = align_sample(model,sample)
     if not result.feasible:
         return sample.key,sample.weight,None,()
-    gradient = tuple(
-        (math.fsum(row[k] for row in result.gradient), *(
-            math.fsum(row[k]*frame[j] for row,frame in zip(result.gradient,sample.frames))
-            for j in range(model.width)))
-        for k in range(model.vocab))
+    gradient = project_gradient(model,sample,result.gradient)
     return sample.key,sample.weight,result.loss,gradient
 
 
@@ -72,24 +121,16 @@ def _shard(job):
     return [_contribution(model,sample) for sample in samples]
 
 
-def step(model,samples,workers=1,rate=0.05,momentum=0.8):
-    """Publish an immutable step only after all complete contributions agree on the input batch."""
-    if type(workers) is not int or workers<1:
-        raise ValueError("positive worker count required")
+def finalize_step(model,contributions,rate=0.05,momentum=0.8):
+    """Publish the weighted momentum update from agreed contribution rows.
+
+    Rows use the same ``(key, weight, loss, gradient)`` shape as
+    :func:`_shard` output; rows with ``loss is None`` are unreachable.
+    Ordinary and segmented resumption share this publication point, so a
+    resumed run applies exactly the same update as one continuous step.
+    """
     if not math.isfinite(rate) or rate<=0 or not 0<=momentum<1:
         raise ValueError("invalid optimization parameters")
-    samples=tuple(samples)
-    if len({sample.key for sample in samples})!=len(samples):
-        raise ValueError("sample identities must be unique within a step")
-    if any(not math.isfinite(row.weight) or row.weight<=0 for row in samples):
-        raise ValueError("sample weights must be finite and positive")
-    if workers==1 or len(samples)<=1:
-        contributions=_shard((model,samples))
-    else:
-        size=(len(samples)+workers-1)//workers
-        jobs=[(model,samples[i:i+size]) for i in range(0,len(samples),size)]
-        with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
-            contributions=[item for shard in pool.map(_shard,jobs) for item in shard]
     good=[row for row in contributions if row[2] is not None]
     total=math.fsum(row[1] for row in good)
     report={"used":[row[0] for row in good],
@@ -106,6 +147,25 @@ def step(model,samples,workers=1,rate=0.05,momentum=0.8):
     if not all(math.isfinite(cell) for tensor in (weights,velocity) for row in tensor for cell in row):
         raise ValueError("training step produced non-finite state")
     return Model(weights,velocity,model.iteration+1),report
+
+
+def step(model,samples,workers=1,rate=0.05,momentum=0.8):
+    """Publish an immutable step only after all complete contributions agree on the input batch."""
+    if type(workers) is not int or workers<1:
+        raise ValueError("positive worker count required")
+    samples=tuple(samples)
+    if len({sample.key for sample in samples})!=len(samples):
+        raise ValueError("sample identities must be unique within a step")
+    if any(not math.isfinite(row.weight) or row.weight<=0 for row in samples):
+        raise ValueError("sample weights must be finite and positive")
+    if workers==1 or len(samples)<=1:
+        contributions=_shard((model,samples))
+    else:
+        size=(len(samples)+workers-1)//workers
+        jobs=[(model,samples[i:i+size]) for i in range(0,len(samples),size)]
+        with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
+            contributions=[item for shard in pool.map(_shard,jobs) for item in shard]
+    return finalize_step(model,contributions,rate,momentum)
 
 
 def write_checkpoint(path,model):

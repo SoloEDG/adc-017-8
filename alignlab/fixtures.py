@@ -46,6 +46,49 @@ def generate(
         yield Sample(f"sample-{index:04d}", tuple(frames), tuple(labels), weight, cohort)
 
 
+def long_sequence(
+    seed: int = 17,
+    frames: int = 180,
+    target_count: int = 29,
+    width: int = 8,
+    vocab: int = 9,
+    weight: float = 1.0,
+    key: str = "long-seq-17",
+) -> Sample:
+    """One deterministic long sequence for segmented-resume acceptance.
+
+    Defaults are the fixed acceptance load: seed 17, 180 frames, 29 target
+    symbols and 8 feature columns (vocab 9 = blank plus eight symbols). The
+    target stream is drawn first; a slow monotone path (with blanks inserted
+    at adjacent repeated targets) drives a seeded 8-column signal, matching
+    the generator's signal-around-alignment style.
+    """
+    if frames < 1 or target_count < 0 or width < 1 or vocab < 2:
+        raise ValueError("require frames >= 1, target_count >= 0, width >= 1, vocab >= 2")
+    if target_count > 0 and vocab <= 1:
+        raise ValueError("a non-empty target needs vocab >= 2")
+    rng = random.Random(seed)
+    labels = tuple(rng.randrange(1, vocab) for _ in range(target_count))
+
+    path: list[int] = []
+    for index, token in enumerate(labels):
+        if index > 0 and labels[index - 1] == token:
+            path.append(0)
+        path.append(token)
+    if not path:
+        path = [0]
+
+    noise = 0.35
+    rows = []
+    for position in range(frames):
+        symbol = path[position * len(path) // frames]
+        rows.append(tuple(
+            (1.25 if channel == symbol % width else 0.0) + rng.uniform(-noise, noise)
+            for channel in range(width)
+        ))
+    return Sample(key, tuple(rows), labels, weight, "long")
+
+
 def demo() -> tuple[Sample, ...]:
     blank = (1.4, -0.1, 0.2, 0.0)
     one = (-0.3, 1.6, 0.1, 0.2)
